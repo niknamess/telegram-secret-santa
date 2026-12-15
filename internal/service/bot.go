@@ -52,7 +52,11 @@ func NewSecretSantaBot(token string, admins []string, storage domain.StorageInte
 		return nil, err
 	}
 
-	bot, err := tgbotapi.NewBotAPIWithClient(token, tgbotapi.APIEndpoint, &http.Client{Timeout: 15 * time.Second})
+	client := &telegramHTTPClient{
+		client: &http.Client{Timeout: 15 * time.Second},
+		token:  token,
+	}
+	bot, err := tgbotapi.NewBotAPIWithClient(token, tgbotapi.APIEndpoint, client)
 	if err != nil {
 		return nil, err
 	}
