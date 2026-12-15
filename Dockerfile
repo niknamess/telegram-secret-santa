@@ -3,26 +3,21 @@ FROM golang:1.21-alpine AS builder
 
 WORKDIR /app
 
-# Copy go mod files
 COPY go.mod go.sum ./
 RUN go mod download
 
-# Copy source code
 COPY . .
 
-# Build application
-RUN CGO_ENABLED=0 GOOS=linux go build -a -installsuffix cgo -o secret-santa-bot .
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
+    go build -trimpath -ldflags="-s -w" -o /out/secret-santa-bot .
 
-# Final stage
-FROM alpine:latest
+# Runtime stage: CA certificates, timezone data and nonroot user are included.
+FROM gcr.io/distroless/static-debian12:nonroot
 
-RUN apk --no-cache add ca-certificates tzdata
+WORKDIR /app
+COPY --from=builder /out/secret-santa-bot /app/secret-santa-bot
 
-WORKDIR /root/
-
-# Copy binary from builder stage
-COPY --from=builder /app/secret-santa-bot .
-
-# Run application
-CMD ["./secret-santa-bot"]
-
+USER nonroot:nonroot
+ENTRYPOINT ["/app/secret-santa-bot"]

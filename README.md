@@ -99,6 +99,36 @@ docker compose logs -f bot
 docker compose down
 ```
 
+### В VM Proxmox с distroless-образом
+
+Proxmox VE не запускает Docker-образы напрямую. Рекомендуемый вариант — отдельная VM с Debian или Ubuntu, Docker Engine и Docker Compose plugin. Запуск внутри LXC тоже возможен, но требует отдельной настройки nesting и прав контейнера; эта инструкция рассчитана на VM.
+
+1. Скопируйте проект в VM и создайте `.env` из `.env.example`.
+2. Соберите и запустите сервисы:
+
+```bash
+docker compose up -d --build
+```
+
+3. Проверьте состояние и журналы:
+
+```bash
+docker compose ps
+docker compose logs -f bot
+```
+
+4. Для обновления бота после изменения кода:
+
+```bash
+docker compose up -d --build bot
+```
+
+Обновление использует прежний named volume `redis-data`, поэтому игровые данные сохраняются. Не используйте `docker compose down -v`, если том с данными нужно сохранить.
+
+Runtime-образ бота — `gcr.io/distroless/static-debian12:nonroot`. Он содержит статический Go-бинарник, CA-сертификаты и timezone data, но не содержит shell, `apk` или пакетный менеджер. Процесс работает от `nonroot`, корневая файловая система доступна только для чтения, capabilities удалены, а `no-new-privileges` включён. Поэтому диагностика выполняется через `docker compose logs` и `docker inspect`, а не через `docker exec ... sh`.
+
+Redis остаётся на официальном образе `redis:7-alpine` и доступен боту через внутреннюю сеть Compose. Его порт `6378` на хосте привязан только к `127.0.0.1` для локального администрирования; открывать Redis в сеть или интернет не требуется. Telegram работает через исходящие HTTPS-запросы, поэтому входящий проброс портов для бота не нужен.
+
 ### Локально с Redis в Docker
 
 1. Запустите Redis:

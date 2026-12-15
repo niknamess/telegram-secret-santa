@@ -5,7 +5,7 @@ services:
     image: redis:7-alpine
     container_name: secret-santa-redis
     ports:
-      - "6378:6379"
+      - "127.0.0.1:6378:6379"
     volumes:
       - redis-data:/data
     command: redis-server --appendonly yes
@@ -33,6 +33,11 @@ services:
       - REDIS_DB=${REDIS_DB:-0}
       - TRIGGER_WORDS=${TRIGGER_WORDS:-}
     restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
 
 volumes:
   redis-data:
