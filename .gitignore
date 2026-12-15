@@ -9,6 +9,10 @@ secret-santa-bot
 # Test binary
 *.test
 
+#Work toolchain
+*.work
+*.tmp
+
 # Output of the go coverage tool
 *.out
 

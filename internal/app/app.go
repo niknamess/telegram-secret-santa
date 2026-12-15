@@ -28,7 +28,7 @@ func Run() {
 	}
 	defer storage.Close()
 
-	bot, err := service.NewSecretSantaBot(cfg.Telegram.BotToken, cfg.Telegram.Admins, storage, cfg.TriggerWords)
+	bot, err := service.NewSecretSantaBot(cfg.Telegram.BotToken, cfg.Telegram.Admins, storage, cfg.TriggerWords, cfg.Telegram.Language)
 	if err != nil {
 		log.Fatalf("Failed to create bot: %v", err)
 	}
@@ -47,18 +47,6 @@ func runBot(bot *service.SecretSantaBot) {
 	log.Printf("Bot started and ready!")
 
 	for update := range updates {
-		if update.Message != nil {
-			if update.Message.From != nil {
-				bot.SaveUserInfo(update.Message.From)
-			}
-			if update.Message.Text != "" {
-				bot.CheckTriggerWords(update.Message)
-			}
-			if update.Message.IsCommand() {
-				bot.HandleCommand(update)
-			} else if update.Message.ForwardFrom != nil {
-				bot.HandleForwardedMessage(update.Message)
-			}
-		}
+		bot.HandleUpdate(update)
 	}
 }

@@ -1,13 +1,13 @@
 package service
 
 import (
-	"encoding/json"
 	"fmt"
-	"io"
 	"log"
 	"math/rand"
 	"net/http"
+	"sort"
 	"strings"
+	"time"
 
 	"telegram-secret-santa/internal/domain"
 
@@ -43,18 +43,26 @@ type SecretSantaBot struct {
 	Admins       map[string]bool
 	TriggerWords []string
 	UserTriggers map[int64][]string
+	Language     Language
 }
 
-func NewSecretSantaBot(token string, admins []string, storage domain.StorageInterface, triggerWords []string) (*SecretSantaBot, error) {
-	bot, err := tgbotapi.NewBotAPI(token)
+func NewSecretSantaBot(token string, admins []string, storage domain.StorageInterface, triggerWords []string, language string) (*SecretSantaBot, error) {
+	normalizedLanguage, err := NormalizeLanguage(language)
+	if err != nil {
+		return nil, err
+	}
+
+	bot, err := tgbotapi.NewBotAPIWithClient(token, tgbotapi.APIEndpoint, &http.Client{Timeout: 15 * time.Second})
 	if err != nil {
 		return nil, err
 	}
 
 	adminMap := make(map[string]bool)
 	for _, admin := range admins {
-		adminUsername := strings.TrimPrefix(admin, "@")
-		adminMap[strings.ToLower(adminUsername)] = true
+		adminUsername := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(admin), "@"))
+		if adminUsername != "" {
+			adminMap[adminUsername] = true
+		}
 	}
 
 	return &SecretSantaBot{
@@ -63,6 +71,7 @@ func NewSecretSantaBot(token string, admins []string, storage domain.StorageInte
 		Admins:       adminMap,
 		TriggerWords: triggerWords,
 		UserTriggers: make(map[int64][]string),
+		Language:     normalizedLanguage,
 	}, nil
 }
 
@@ -74,38 +83,45 @@ func (s *SecretSantaBot) IsAdmin(username string) bool {
 	return s.Admins[usernameLower]
 }
 
-func (s *SecretSantaBot) AddParticipant(userID int64, username, fullName string) error {
-	p := &domain.Participant{
-		UserID:   userID,
-		Username: username,
-		FullName: fullName,
+func participantFromUser(user *tgbotapi.User) *domain.Participant {
+	fullName := strings.TrimSpace(strings.TrimSpace(user.FirstName) + " " + strings.TrimSpace(user.LastName))
+	return &domain.Participant{UserID: user.ID, Username: user.UserName, FullName: fullName}
+}
+
+func (s *SecretSantaBot) invalidateGame() error {
+	if err := s.Storage.DeleteAllAssignments(); err != nil {
+		return fmt.Errorf("failed to invalidate assignments: %w", err)
 	}
-	return s.Storage.SaveParticipant(p)
+	if err := s.Storage.ResetGameState(); err != nil {
+		return fmt.Errorf("failed to reset game state: %w", err)
+	}
+	return nil
+}
+
+func (s *SecretSantaBot) AddParticipant(userID int64, username, fullName string) error {
+	return s.addParticipant(userID, username, fullName)
 }
 
 func (s *SecretSantaBot) SaveUserInfo(user *tgbotapi.User) {
 	if user == nil || user.ID == 0 {
 		return
 	}
-	fullName := user.FirstName
-	if user.LastName != "" {
-		fullName += " " + user.LastName
+	p := participantFromUser(user)
+	if err := s.Storage.SaveKnownUser(p); err != nil {
+		log.Printf("SaveUserInfo: failed to save known user userID=%d: %v", user.ID, err)
 	}
-	if user.UserName != "" {
-		existing, _ := s.Storage.GetParticipant(user.ID)
-		if existing == nil {
-			s.AddParticipant(user.ID, user.UserName, fullName)
-			log.Printf("SaveUserInfo: saved user info userID=%d, username=%s, fullName=%s", user.ID, user.UserName, fullName)
-		} else {
-			if existing.Username != user.UserName || existing.FullName != fullName {
-				existing.Username = user.UserName
-				existing.FullName = fullName
-				s.Storage.SaveParticipant(existing)
-				log.Printf("SaveUserInfo: updated user info userID=%d, username=%s, fullName=%s", user.ID, user.UserName, fullName)
-			}
+
+	existing, err := s.Storage.GetParticipant(user.ID)
+	if err != nil {
+		log.Printf("SaveUserInfo: failed to get participant userID=%d: %v", user.ID, err)
+		return
+	}
+	if existing != nil && (existing.Username != p.Username || existing.FullName != p.FullName) {
+		existing.Username = p.Username
+		existing.FullName = p.FullName
+		if err := s.Storage.SaveParticipant(existing); err != nil {
+			log.Printf("SaveUserInfo: failed to update participant userID=%d: %v", user.ID, err)
 		}
-	} else {
-		log.Printf("SaveUserInfo: user userID=%d has no username, skipping", user.ID)
 	}
 }
 
@@ -113,12 +129,7 @@ func (s *SecretSantaBot) RemoveParticipant(userID int64) error {
 	if err := s.Storage.DeleteParticipant(userID); err != nil {
 		return err
 	}
-
 	if err := s.Storage.DeleteAllRestrictionsForUser(userID); err != nil {
-		return err
-	}
-
-	if err := s.Storage.DeleteAssignment(userID); err != nil {
 		return err
 	}
 
@@ -126,7 +137,6 @@ func (s *SecretSantaBot) RemoveParticipant(userID int64) error {
 	if err != nil {
 		return err
 	}
-
 	for otherUserID, userRestrictions := range restrictions {
 		for forbiddenID := range userRestrictions {
 			if forbiddenID == userID {
@@ -137,28 +147,97 @@ func (s *SecretSantaBot) RemoveParticipant(userID int64) error {
 		}
 	}
 
-	return nil
+	if err := s.Storage.DeleteWish(userID); err != nil {
+		return err
+	}
+	if err := s.Storage.DeleteAllCommentsForUser(userID); err != nil {
+		return err
+	}
+	return s.invalidateGame()
 }
 
 func (s *SecretSantaBot) AddRestriction(userID, forbiddenUserID, creatorID int64) error {
-	log.Printf("AddRestriction: saving to Redis - userID=%d, forbiddenUserID=%d, creatorID=%d", userID, forbiddenUserID, creatorID)
-	err := s.Storage.SaveRestriction(userID, forbiddenUserID, creatorID)
-	if err != nil {
-		log.Printf("AddRestriction: failed to save to Redis: %v", err)
+	if err := s.Storage.SaveRestriction(userID, forbiddenUserID, creatorID); err != nil {
 		return err
 	}
-	log.Printf("AddRestriction: successfully saved to Redis")
-	return nil
+	return s.invalidateGame()
 }
 
 func (s *SecretSantaBot) RemoveRestriction(userID, forbiddenUserID int64) error {
-	log.Printf("RemoveRestriction: deleting from Redis - userID=%d, forbiddenUserID=%d", userID, forbiddenUserID)
-	err := s.Storage.DeleteRestriction(userID, forbiddenUserID)
-	if err != nil {
-		log.Printf("RemoveRestriction: failed to delete from Redis: %v", err)
+	if err := s.Storage.DeleteRestriction(userID, forbiddenUserID); err != nil {
 		return err
 	}
-	log.Printf("RemoveRestriction: successfully deleted from Redis")
+	return s.invalidateGame()
+}
+
+func findAssignments(participantIDs []int64, restrictions map[int64]map[int64]bool) (map[int64]int64, bool) {
+	givers := append([]int64(nil), participantIDs...)
+	sort.Slice(givers, func(i, j int) bool { return givers[i] < givers[j] })
+	rand.Shuffle(len(givers), func(i, j int) { givers[i], givers[j] = givers[j], givers[i] })
+
+	candidates := make(map[int64][]int64, len(participantIDs))
+	for _, giverID := range participantIDs {
+		for _, receiverID := range participantIDs {
+			if giverID == receiverID || restrictions[giverID][receiverID] {
+				continue
+			}
+			candidates[giverID] = append(candidates[giverID], receiverID)
+		}
+		rand.Shuffle(len(candidates[giverID]), func(i, j int) {
+			candidates[giverID][i], candidates[giverID][j] = candidates[giverID][j], candidates[giverID][i]
+		})
+	}
+
+	assignments := make(map[int64]int64, len(participantIDs))
+	matchedGiver := make(map[int64]int64, len(participantIDs))
+	var augment func(int64, map[int64]bool) bool
+	augment = func(giverID int64, seen map[int64]bool) bool {
+		for _, receiverID := range candidates[giverID] {
+			if seen[receiverID] {
+				continue
+			}
+			seen[receiverID] = true
+			previousGiver, occupied := matchedGiver[receiverID]
+			if !occupied || augment(previousGiver, seen) {
+				matchedGiver[receiverID] = giverID
+				assignments[giverID] = receiverID
+				return true
+			}
+		}
+		return false
+	}
+
+	for _, giverID := range givers {
+		if !augment(giverID, make(map[int64]bool)) {
+			return nil, false
+		}
+	}
+	return assignments, true
+}
+
+func validateAssignments(participants map[int64]*domain.Participant, restrictions map[int64]map[int64]bool, assignments map[int64]int64) error {
+	if len(assignments) != len(participants) {
+		return fmt.Errorf("assignment count does not match participant count")
+	}
+	receivers := make(map[int64]bool, len(assignments))
+	for giverID, receiverID := range assignments {
+		if participants[giverID] == nil || participants[receiverID] == nil {
+			return fmt.Errorf("assignment references an unknown participant")
+		}
+		if giverID == receiverID {
+			return fmt.Errorf("self-assignment detected")
+		}
+		if restrictions[giverID][receiverID] {
+			return fmt.Errorf("assignment violates a restriction")
+		}
+		if receivers[receiverID] {
+			return fmt.Errorf("receiver is assigned more than once")
+		}
+		receivers[receiverID] = true
+	}
+	if len(receivers) != len(participants) {
+		return fmt.Errorf("not every participant has a giver")
+	}
 	return nil
 }
 
@@ -167,153 +246,85 @@ func (s *SecretSantaBot) GenerateAssignments() error {
 	if err != nil {
 		return fmt.Errorf("failed to get participants: %w", err)
 	}
-
 	if len(participants) < 2 {
 		return fmt.Errorf("at least 2 participants required")
 	}
-
 	restrictions, _, err := s.Storage.GetAllRestrictions()
 	if err != nil {
 		return fmt.Errorf("failed to get restrictions: %w", err)
 	}
-	log.Printf("GenerateAssignments: loaded %d user restrictions from Redis", len(restrictions))
-	totalRestrictions := 0
-	for _, userRestrictions := range restrictions {
-		totalRestrictions += len(userRestrictions)
-	}
-	log.Printf("GenerateAssignments: total restrictions count: %d", totalRestrictions)
 
 	participantIDs := make([]int64, 0, len(participants))
 	for id := range participants {
 		participantIDs = append(participantIDs, id)
 	}
+	assignments, ok := findAssignments(participantIDs, restrictions)
+	if !ok {
+		return fmt.Errorf("failed to create assignment with current restrictions")
+	}
+	if err := validateAssignments(participants, restrictions, assignments); err != nil {
+		return fmt.Errorf("generated invalid assignments: %w", err)
+	}
+	if err := s.Storage.ReplaceAssignments(assignments); err != nil {
+		return fmt.Errorf("failed to save assignments: %w", err)
+	}
+	log.Printf("GenerateAssignments: saved a valid assignment for %d participants", len(participants))
+	return nil
+}
 
-	maxAttempts := 1000
-	for attempt := 0; attempt < maxAttempts; attempt++ {
-		receivers := make([]int64, len(participantIDs))
-		copy(receivers, participantIDs)
-		rand.Shuffle(len(receivers), func(i, j int) {
-			receivers[i], receivers[j] = receivers[j], receivers[i]
-		})
+func (s *SecretSantaBot) ValidateAssignments() error {
+	participants, err := s.Storage.GetAllParticipants()
+	if err != nil {
+		return err
+	}
+	restrictions, _, err := s.Storage.GetAllRestrictions()
+	if err != nil {
+		return err
+	}
+	assignments, err := s.Storage.GetAllAssignments()
+	if err != nil {
+		return err
+	}
+	return validateAssignments(participants, restrictions, assignments)
+}
 
-		valid := true
-		assignments := make(map[int64]int64)
-
-		for i, giverID := range participantIDs {
-			receiverID := receivers[i]
-
-			if giverID == receiverID {
-				valid = false
-				break
-			}
-
-			if userRestrictions, ok := restrictions[giverID]; ok && userRestrictions[receiverID] {
-				valid = false
-				break
-			}
-
-			assignments[giverID] = receiverID
-		}
-
-		if valid {
-			log.Printf("GenerateAssignments: valid assignment found on attempt %d", attempt+1)
-
-			var logBuilder strings.Builder
-			logBuilder.WriteString("\n")
-			logBuilder.WriteString("═══════════════════════════════════════════════════════════\n")
-			logBuilder.WriteString("🎅 РАСПРЕДЕЛЕНИЕ ТАЙНОГО САНТЫ 🎅\n")
-			logBuilder.WriteString("═══════════════════════════════════════════════════════════\n")
-			logBuilder.WriteString("\n")
-
-			for giverID, receiverID := range assignments {
-				if err := s.Storage.SaveAssignment(giverID, receiverID); err != nil {
-					return fmt.Errorf("failed to save assignment: %w", err)
-				}
-
-				giver, err := s.Storage.GetParticipant(giverID)
-				receiver, err2 := s.Storage.GetParticipant(receiverID)
-				if err == nil && err2 == nil && giver != nil && receiver != nil {
-					giverName := giver.FullName
-					if giver.Username != "" {
-						giverName += " (@" + giver.Username + ")"
-					}
-					receiverName := receiver.FullName
-					if receiver.Username != "" {
-						receiverName += " (@" + receiver.Username + ")"
-					}
-					logBuilder.WriteString(fmt.Sprintf("  🎁 %s\n", giverName))
-					logBuilder.WriteString(fmt.Sprintf("     └─> дарит подарок: %s\n", receiverName))
-
-					receiverWish, err3 := s.Storage.GetWish(receiverID)
-					if err3 == nil && receiverWish != "" {
-						logBuilder.WriteString(fmt.Sprintf("        💝 Желание: %s\n", receiverWish))
-					} else {
-						logBuilder.WriteString("        💝 Желание: не указано\n")
-					}
-
-					comments, err4 := s.Storage.GetComments(receiverID)
-					if err4 == nil && len(comments) > 0 {
-						logBuilder.WriteString("        💬 Комментарии от участников:\n")
-						allParticipants, _ := s.Storage.GetAllParticipants()
-						for authorID, comment := range comments {
-							author, ok := allParticipants[authorID]
-							if ok && author != nil {
-								authorName := author.FullName
-								if author.Username != "" {
-									authorName += " (@" + author.Username + ")"
-								}
-								logBuilder.WriteString(fmt.Sprintf("          👤 %s: %s\n", authorName, comment))
-							} else {
-								logBuilder.WriteString(fmt.Sprintf("          👤 Участник (ID: %d): %s\n", authorID, comment))
-							}
-						}
-					}
-
-					logBuilder.WriteString(fmt.Sprintf("        (ID: %d -> %d)\n", giverID, receiverID))
-					logBuilder.WriteString("\n")
-				} else {
-					logBuilder.WriteString(fmt.Sprintf("  🎁 userID:%d\n", giverID))
-					logBuilder.WriteString(fmt.Sprintf("     └─> дарит подарок: userID:%d\n", receiverID))
-
-					receiverWish, err3 := s.Storage.GetWish(receiverID)
-					if err3 == nil && receiverWish != "" {
-						logBuilder.WriteString(fmt.Sprintf("        💝 Желание: %s\n", receiverWish))
-					} else {
-						logBuilder.WriteString("        💝 Желание: не указано\n")
-					}
-
-					comments, err4 := s.Storage.GetComments(receiverID)
-					if err4 == nil && len(comments) > 0 {
-						logBuilder.WriteString("        💬 Комментарии от участников:\n")
-						allParticipants, _ := s.Storage.GetAllParticipants()
-						for authorID, comment := range comments {
-							author, ok := allParticipants[authorID]
-							if ok && author != nil {
-								authorName := author.FullName
-								if author.Username != "" {
-									authorName += " (@" + author.Username + ")"
-								}
-								logBuilder.WriteString(fmt.Sprintf("          👤 %s: %s\n", authorName, comment))
-							} else {
-								logBuilder.WriteString(fmt.Sprintf("          👤 Участник (ID: %d): %s\n", authorID, comment))
-							}
-						}
-					}
-
-					logBuilder.WriteString("\n")
-				}
-			}
-
-			logBuilder.WriteString("═══════════════════════════════════════════════════════════\n")
-			logBuilder.WriteString("✅ Все назначения успешно сохранены в Redis\n")
-			logBuilder.WriteString("═══════════════════════════════════════════════════════════\n")
-
-			log.Printf("%s", logBuilder.String())
-			return nil
-		}
+func splitTelegramMessage(text string, limit int) []string {
+	if limit <= 0 || text == "" {
+		return []string{text}
 	}
 
-	return fmt.Errorf("failed to create assignment with current restrictions")
+	// Telegram measures text and entity offsets in UTF-16 code units.
+	runes := []rune(text)
+	chunks := make([]string, 0, (len(runes)/limit)+1)
+	for len(runes) > 0 {
+		units := 0
+		cut := 0
+		newlineCut := 0
+		for i, r := range runes {
+			runeUnits := 1
+			if r > 0xFFFF {
+				runeUnits = 2
+			}
+			if units+runeUnits > limit {
+				break
+			}
+			units += runeUnits
+			cut = i + 1
+			if r == '\n' && units >= limit/2 {
+				newlineCut = cut
+			}
+		}
+		if cut == 0 {
+			// A single non-BMP rune needs two units; do not split its surrogate pair.
+			cut = 1
+		}
+		if cut < len(runes) && newlineCut > 0 {
+			cut = newlineCut
+		}
+		chunks = append(chunks, string(runes[:cut]))
+		runes = runes[cut:]
+	}
+	return chunks
 }
 
 func (s *SecretSantaBot) SendAssignment(userID int64) error {
@@ -333,60 +344,103 @@ func (s *SecretSantaBot) SendAssignment(userID int64) error {
 		return fmt.Errorf("participant not found")
 	}
 
-	message := fmt.Sprintf("🎅 Тайный Санта назначен!\n\n"+
-		"Вы дарите подарок: %s", receiver.FullName)
-
+	message := s.t("assignment_header", receiver.FullName)
 	if receiver.Username != "" {
 		message += fmt.Sprintf(" (@%s)", receiver.Username)
 	}
 
 	receiverWish, err := s.Storage.GetWish(receiverID)
-	if err == nil && receiverWish != "" {
-		message += fmt.Sprintf("\n\n💝 Желание получателя:\n%s", receiverWish)
-		log.Printf("SendAssignment: sending message to userID=%d with wish for receiverID=%d", userID, receiverID)
-	} else {
-		log.Printf("SendAssignment: sending message to userID=%d without wish (receiverID=%d has no wish)", userID, receiverID)
+	if err != nil {
+		return fmt.Errorf("failed to get receiver wish: %w", err)
+	}
+	if receiverWish != "" {
+		message += s.t("assignment_wish", receiverWish)
 	}
 
 	comments, err := s.Storage.GetComments(receiverID)
-	if err == nil && len(comments) > 0 {
-		message += "\n\n💬 Комментарии от участников:"
-		participants, _ := s.Storage.GetAllParticipants()
-		for authorID, comment := range comments {
-			author, ok := participants[authorID]
-			if ok && author != nil {
-				authorName := author.FullName
+	if err != nil {
+		return fmt.Errorf("failed to get receiver comments: %w", err)
+	}
+	if len(comments) > 0 {
+		participants, err := s.Storage.GetAllParticipants()
+		if err != nil {
+			return fmt.Errorf("failed to get comment authors: %w", err)
+		}
+		message += s.t("assignment_comments_header")
+		authorIDs := make([]int64, 0, len(comments))
+		for authorID := range comments {
+			authorIDs = append(authorIDs, authorID)
+		}
+		sort.Slice(authorIDs, func(i, j int) bool { return authorIDs[i] < authorIDs[j] })
+		for _, authorID := range authorIDs {
+			authorName := s.t("assignment_comment_author", authorID)
+			if author := participants[authorID]; author != nil {
+				authorName = author.FullName
 				if author.Username != "" {
 					authorName += " (@" + author.Username + ")"
 				}
-				message += fmt.Sprintf("\n\n👤 %s:\n%s", authorName, comment)
-			} else {
-				message += fmt.Sprintf("\n\n👤 Участник (ID: %d):\n%s", authorID, comment)
 			}
+			message += fmt.Sprintf("\n\n👤 %s:\n%s", authorName, comments[authorID])
 		}
-		log.Printf("SendAssignment: sending message to userID=%d with %d comments for receiverID=%d", userID, len(comments), receiverID)
 	}
 
-	msg := tgbotapi.NewMessage(userID, message)
-	_, err = s.Bot.Send(msg)
-	if err != nil {
-		log.Printf("SendAssignment: failed to send message to userID=%d: %v", userID, err)
-	} else {
-		log.Printf("SendAssignment: successfully sent message to userID=%d", userID)
+	for _, chunk := range splitTelegramMessage(message, 4000) {
+		if _, err := s.Bot.Send(tgbotapi.NewMessage(userID, chunk)); err != nil {
+			log.Printf("SendAssignment: failed to send message to userID=%d: %v", userID, err)
+			return err
+		}
 	}
-	return err
+	return nil
+}
+
+func (s *SecretSantaBot) HandleUpdate(update tgbotapi.Update) {
+	msg := update.Message
+	if msg == nil {
+		return
+	}
+	if msg.From != nil {
+		s.SaveUserInfo(msg.From)
+	}
+	if msg.IsCommand() {
+		s.HandleCommand(update)
+		return
+	}
+	if msg.Text != "" {
+		s.CheckTriggerWords(msg)
+	}
+	if msg.ForwardFrom != nil {
+		s.HandleForwardedMessage(msg)
+	}
 }
 
 func (s *SecretSantaBot) HandleCommand(update tgbotapi.Update) {
 	msg := update.Message
-	if msg != nil && msg.From != nil {
-		s.SaveUserInfo(msg.From)
+	if msg == nil || msg.From == nil {
+		return
 	}
 	command := strings.ToLower(msg.Command())
 
 	switch command {
-	case "start", "help":
+	case "start":
+		s.handleStart(msg)
+
+	case "help":
 		s.sendHelpMessage(msg)
+
+	case "cabinet", "lk":
+		s.handleCabinet(msg)
+
+	case "setlimit":
+		s.handleSetLimit(msg)
+
+	case "invite":
+		s.handleInvite(msg)
+
+	case "inviteall":
+		s.handleInviteAll(msg)
+
+	case "newinvite":
+		s.handleNewInvite(msg)
 
 	case "startgame":
 		s.handleSendAssignments(msg)
@@ -446,84 +500,23 @@ func (s *SecretSantaBot) HandleCommand(update tgbotapi.Update) {
 		s.handleAddComment(msg)
 
 	default:
-		s.sendMessage(msg.Chat.ID, "Неизвестная команда. Используйте /help для списка команд.")
+		s.sendMessage(msg.Chat.ID, s.t("unknown_command"))
 	}
 }
 
 func (s *SecretSantaBot) sendHelpMessage(msg *tgbotapi.Message) {
-	chatID := msg.Chat.ID
-	username := msg.From.UserName
-	isAdmin := s.IsAdmin(username)
-
-	var helpText string
-	if isAdmin {
-		helpText = `🎅 *Бот для Тайного Санты*
-
-*Команды для всех:*
-
-/add - Добавить себя в игру
-/adduser @username - Добавить участника по username (в группах - через упоминание, в личке - перешлите сообщение от пользователя)
-/remove - Удалить себя из игры
-/list - Список участников
-/restrict @username - Добавить ограничение (вы не получите этого человека)
-/unrestrict @username - Удалить ограничение (только свои или админ может удалять любые)
-/restrictions - Показать все ограничения
-/status - Показать статус игры
-/members - Показать количество участников в группе (только в группах)
-/wish текст - Указать или изменить желание (что вы хотите получить от тайного санта)
-/mywish - Показать ваше текущее желание
-/deletewish - Удалить ваше желание
-/addtrigger слово - Добавить слово-триггер (при упоминании этого слова бот отправит специальное сообщение)
-/addtriggermessage слово|сообщение - Добавить сообщение к триггерному слову (сообщения выбираются случайно)
-/comment @username текст - Добавить комментарий/подсказку для участника (что нужно дарить)
-
-*Команды для администраторов:*
-
-/generate - Сгенерировать распределение
-/startgame или /send - Начать игру (отправить всем участникам их получателей)
-/reset - Сбросить игру
-
-*Пример использования:*
-1. Участники добавляются через /add
-2. Устанавливаются ограничения через /restrict @username
-3. Участники указывают желания через /wish
-4. Администратор генерирует распределение через /generate
-5. Администратор начинает игру через /startgame`
-	} else {
-		helpText = `🎅 *Бот для Тайного Санты*
-
-*Команды:*
-
-/add - Добавить себя в игру
-/adduser @username - Добавить участника по username (в группах - через упоминание, в личке - перешлите сообщение от пользователя)
-/remove - Удалить себя из игры
-/list - Список участников
-/restrict @username - Добавить ограничение (вы не получите этого человека)
-/unrestrict @username - Удалить ограничение (только свои или админ может удалять любые)
-/restrictions - Показать все ограничения
-/status - Показать статус игры
-/members - Показать количество участников в группе (только в группах)
-/wish текст - Указать или изменить желание (что вы хотите получить от тайного санта)
-/mywish - Показать ваше текущее желание
-/deletewish - Удалить ваше желание
-/addtrigger слово - Добавить слово-триггер (при упоминании этого слова бот отправит специальное сообщение)
-/addtriggermessage слово|сообщение - Добавить сообщение к триггерному слову (сообщения выбираются случайно)
-/comment @username текст - Добавить комментарий/подсказку для участника (что нужно дарить)
-
-*Пример использования:*
-1. Участники добавляются через /add
-2. Устанавливаются ограничения через /restrict @username
-3. Участники указывают желания через /wish
-4. Администратор генерирует распределение
-5. Администратор начинает игру`
+	helpKey := "help_user"
+	if s.IsAdmin(msg.From.UserName) {
+		helpKey = "help_admin"
 	}
+	helpText := s.t(helpKey)
 
-	response := tgbotapi.NewMessage(chatID, helpText)
+	response := tgbotapi.NewMessage(msg.Chat.ID, helpText)
 	response.ParseMode = "Markdown"
 	_, err := s.Bot.Send(response)
 	if err != nil {
 		log.Printf("Failed to send help message: %v", err)
-		responsePlain := tgbotapi.NewMessage(chatID, helpText)
+		responsePlain := tgbotapi.NewMessage(msg.Chat.ID, helpText)
 		responsePlain.ParseMode = ""
 		s.Bot.Send(responsePlain)
 	}
@@ -531,172 +524,124 @@ func (s *SecretSantaBot) sendHelpMessage(msg *tgbotapi.Message) {
 
 func (s *SecretSantaBot) handleAddParticipant(msg *tgbotapi.Message) {
 	userID := msg.From.ID
-	username := msg.From.UserName
-	fullName := msg.From.FirstName
-	if msg.From.LastName != "" {
-		fullName += " " + msg.From.LastName
-	}
-
-	if err := s.AddParticipant(userID, username, fullName); err != nil {
-		s.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ Ошибка при добавлении: %v", err))
+	existing, err := s.Storage.GetParticipant(userID)
+	if err != nil {
+		s.sendMessage(msg.Chat.ID, s.t("error_check_participant", err))
 		return
 	}
-	s.sendMessage(msg.Chat.ID, fmt.Sprintf("✅ Вы добавлены в игру, %s!", fullName))
+	if existing != nil {
+		s.sendMessage(msg.Chat.ID, s.t("already_participating"))
+		return
+	}
+	p := participantFromUser(msg.From)
+	if err := s.AddParticipant(userID, p.Username, p.FullName); err != nil {
+		s.sendAddParticipantError(msg, err)
+		return
+	}
+	s.sendMessage(msg.Chat.ID, s.t("added_self", p.FullName))
 }
 
 func (s *SecretSantaBot) handleAddUserByUsername(msg *tgbotapi.Message) {
-	text := strings.TrimSpace(msg.CommandArguments())
-	if text == "" {
-		s.sendMessage(msg.Chat.ID, "❌ Укажите username пользователя. Пример: /adduser @username")
+	argument := strings.TrimSpace(msg.CommandArguments())
+	fields := strings.Fields(argument)
+	if len(fields) == 0 {
+		s.sendMessage(msg.Chat.ID, s.t("adduser_username_required"))
 		return
 	}
 
-	username := strings.TrimPrefix(text, "@")
-	log.Printf("handleAddUserByUsername: searching for username=%s, chatID=%d, isGroup=%v", username, msg.Chat.ID, msg.Chat.IsGroup() || msg.Chat.IsSuperGroup())
-
-	var targetUser *tgbotapi.User
-	var hasTextMention bool
-
-	if len(msg.Entities) > 0 {
-		log.Printf("handleAddUserByUsername: found %d entities", len(msg.Entities))
-		for i, entity := range msg.Entities {
-			log.Printf("handleAddUserByUsername: entity[%d] type=%s, offset=%d, length=%d", i, entity.Type, entity.Offset, entity.Length)
-			if entity.Type == "text_mention" && entity.User != nil {
-				hasTextMention = true
-				log.Printf("handleAddUserByUsername: text_mention found, userID=%d, username=%s", entity.User.ID, entity.User.UserName)
-				if entity.User.UserName == username || strings.EqualFold(entity.User.UserName, username) || username == "" {
-					targetUser = entity.User
-					log.Printf("handleAddUserByUsername: matched user via text_mention: userID=%d, username=%s", targetUser.ID, targetUser.UserName)
-					break
-				}
-			}
-			if entity.Type == "mention" {
-				mentionText := msg.Text[entity.Offset : entity.Offset+entity.Length]
-				log.Printf("handleAddUserByUsername: mention found, text=%s", mentionText)
-			}
-		}
-		if hasTextMention && targetUser == nil {
-			log.Printf("handleAddUserByUsername: text_mention found but username doesn't match, using text_mention user anyway")
-			for _, entity := range msg.Entities {
-				if entity.Type == "text_mention" && entity.User != nil {
-					targetUser = entity.User
-					log.Printf("handleAddUserByUsername: using text_mention user: userID=%d, username=%s", targetUser.ID, targetUser.UserName)
-					break
-				}
-			}
-		}
-	} else {
-		log.Printf("handleAddUserByUsername: no entities found in message")
+	username := strings.TrimPrefix(fields[0], "@")
+	if username == "" {
+		s.sendMessage(msg.Chat.ID, s.t("adduser_username_empty"))
+		return
 	}
 
+	var targetUser *tgbotapi.User
+	for _, entity := range msg.Entities {
+		if entity.Type != "text_mention" || entity.User == nil || entity.User.ID == 0 {
+			continue
+		}
+		fullName := participantFromUser(entity.User).FullName
+		if strings.EqualFold(entity.User.UserName, username) || strings.EqualFold(fullName, argument) {
+			targetUser = entity.User
+			break
+		}
+	}
+
+	knownUserCount := 0
 	if targetUser == nil {
-		log.Printf("handleAddUserByUsername: trying to find user in saved participants by username=%s", username)
-		allParticipants, err := s.Storage.GetAllParticipants()
+		knownUsers, err := s.Storage.GetAllKnownUsers()
 		if err != nil {
-			log.Printf("handleAddUserByUsername: failed to get saved participants: %v", err)
-		} else {
-			log.Printf("handleAddUserByUsername: checking %d saved participants", len(allParticipants))
-			for userID, participant := range allParticipants {
-				log.Printf("handleAddUserByUsername: participant userID=%d, username=%s, comparing with %s", userID, participant.Username, username)
-				if strings.EqualFold(participant.Username, username) {
-					log.Printf("handleAddUserByUsername: found user in saved participants userID=%d, username=%s", userID, participant.Username)
-					targetUser = &tgbotapi.User{
-						ID:        userID,
-						UserName:  participant.Username,
-						FirstName: strings.Fields(participant.FullName)[0],
-					}
-					if len(strings.Fields(participant.FullName)) > 1 {
-						targetUser.LastName = strings.Join(strings.Fields(participant.FullName)[1:], " ")
-					}
-					break
-				}
+			s.sendMessage(msg.Chat.ID, s.t("error_find_user", err))
+			return
+		}
+		knownUserCount = len(knownUsers)
+		for userID, participant := range knownUsers {
+			if participant != nil && strings.EqualFold(participant.Username, username) {
+				targetUser = &tgbotapi.User{ID: userID, UserName: participant.Username, FirstName: participant.FullName}
+				break
 			}
-			if targetUser == nil {
-				log.Printf("handleAddUserByUsername: user @%s not found in %d saved participants", username, len(allParticipants))
+		}
+	}
+
+	// Participants created before the known-user registry was introduced remain discoverable.
+	if targetUser == nil {
+		participants, err := s.Storage.GetAllParticipants()
+		if err != nil {
+			s.sendMessage(msg.Chat.ID, s.t("error_find_participant", err))
+			return
+		}
+		for userID, participant := range participants {
+			if participant != nil && strings.EqualFold(participant.Username, username) {
+				targetUser = &tgbotapi.User{ID: userID, UserName: participant.Username, FirstName: participant.FullName}
+				break
 			}
 		}
 	}
 
 	if targetUser == nil && (msg.Chat.IsGroup() || msg.Chat.IsSuperGroup()) {
-		log.Printf("handleAddUserByUsername: trying to find user in administrators, chatID=%d", msg.Chat.ID)
 		admins, err := s.Bot.GetChatAdministrators(tgbotapi.ChatAdministratorsConfig{
 			ChatConfig: tgbotapi.ChatConfig{ChatID: msg.Chat.ID},
 		})
 		if err != nil {
-			log.Printf("handleAddUserByUsername: failed to get administrators: %v", err)
+			log.Printf("handleAddUserByUsername: failed to get administrators for chatID=%d: %v", msg.Chat.ID, err)
 		} else {
-			log.Printf("handleAddUserByUsername: found %d administrators", len(admins))
-			for i, admin := range admins {
-				if admin.User != nil {
-					log.Printf("handleAddUserByUsername: admin[%d] userID=%d, username=%s", i, admin.User.ID, admin.User.UserName)
-					if admin.User.UserName == username || strings.EqualFold(admin.User.UserName, username) {
-						targetUser = admin.User
-						log.Printf("handleAddUserByUsername: matched user via administrators: userID=%d, username=%s", targetUser.ID, targetUser.UserName)
-						break
-					}
+			for _, admin := range admins {
+				if admin.User != nil && strings.EqualFold(admin.User.UserName, username) {
+					targetUser = admin.User
+					break
 				}
 			}
 		}
 	}
 
 	if targetUser != nil {
-		log.Printf("handleAddUserByUsername: user found, userID=%d, username=%s, checking if already participant", targetUser.ID, targetUser.UserName)
 		existing, err := s.Storage.GetParticipant(targetUser.ID)
-		if err == nil && existing != nil {
-			log.Printf("handleAddUserByUsername: user already exists as participant")
-			s.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ Пользователь @%s уже участвует в игре.", username))
+		if err != nil {
+			s.sendMessage(msg.Chat.ID, s.t("error_check_participant", err))
+			return
+		}
+		if existing != nil {
+			s.sendMessage(msg.Chat.ID, s.t("user_already_participant", username))
 			return
 		}
 
-		fullName := targetUser.FirstName
-		if targetUser.LastName != "" {
-			fullName += " " + targetUser.LastName
-		}
-		log.Printf("handleAddUserByUsername: adding participant userID=%d, username=%s, fullName=%s", targetUser.ID, targetUser.UserName, fullName)
-		if err := s.AddParticipant(targetUser.ID, targetUser.UserName, fullName); err != nil {
-			log.Printf("handleAddUserByUsername: failed to add participant: %v", err)
-			s.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ Ошибка при добавлении: %v", err))
+		participant := participantFromUser(targetUser)
+		if err := s.AddParticipant(participant.UserID, participant.Username, participant.FullName); err != nil {
+			s.sendAddParticipantError(msg, err)
 			return
 		}
-		log.Printf("handleAddUserByUsername: successfully added participant userID=%d, username=%s", targetUser.ID, targetUser.UserName)
-		s.sendMessage(msg.Chat.ID, fmt.Sprintf("✅ Пользователь %s (@%s) добавлен в игру!", fullName, username))
+		if participant.Username != "" {
+			s.sendMessage(msg.Chat.ID, s.t("added_user_username", participant.FullName, participant.Username))
+		} else {
+			s.sendMessage(msg.Chat.ID, s.t("added_user", participant.FullName))
+		}
 		return
 	}
 
-	log.Printf("handleAddUserByUsername: user not found, checking existing participants")
-	participants, err := s.Storage.GetAllParticipants()
-	if err != nil {
-		log.Printf("handleAddUserByUsername: failed to get participants: %v", err)
-	} else {
-		log.Printf("handleAddUserByUsername: checking %d existing participants", len(participants))
-		for _, participant := range participants {
-			if strings.EqualFold(participant.Username, username) {
-				log.Printf("handleAddUserByUsername: user found in existing participants, userID=%d", participant.UserID)
-				s.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ Пользователь @%s уже участвует в игре.", username))
-				return
-			}
-		}
-	}
-
-	log.Printf("handleAddUserByUsername: user @%s not found, sending error message", username)
-
 	if msg.Chat.IsGroup() || msg.Chat.IsSuperGroup() {
-		errorMsg := fmt.Sprintf("❌ Не удалось найти пользователя @%s в группе.\n\n", username)
-		errorMsg += fmt.Sprintf("*Информация:*\n• Сохранено ботом: %d пользователей\n\n", len(participants))
-		errorMsg += "*Важно:* Telegram Bot API не позволяет получить список всех участников группы.\n\n"
-		errorMsg += fmt.Sprintf("*Как добавить участника:*\n"+
-			"1. *Выберите пользователя из списка:* Начните печатать @%s и выберите пользователя из предложенного списка (не просто напечатайте @username)\n"+
-			"2. Попросите пользователя @%s написать любое сообщение в группе (бот автоматически сохранит его информацию), затем повторите команду\n"+
-			"3. Перешлите любое сообщение от пользователя @%s боту\n\n"+
-			"*Совет:* Самый надежный способ - выбрать пользователя из списка при упоминании (начните печатать @ и выберите из списка).\n\n"+
-			"Используйте /members чтобы посмотреть статистику группы.", username, username, username)
-		s.sendMessage(msg.Chat.ID, errorMsg)
+		s.sendMessage(msg.Chat.ID, s.t("adduser_not_found_group", username, knownUserCount, username))
 	} else {
-		s.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ Не удалось найти пользователя @%s.\n\n"+
-			"*Как добавить участника по username:*\n"+
-			"1. Перешлите любое сообщение от пользователя @%s боту\n"+
-			"2. Или попросите пользователя @%s написать боту /add\n\n"+
-			"*Альтернатива:* Если вы знаете username, перешлите сообщение от этого пользователя боту.", username, username, username))
+		s.sendMessage(msg.Chat.ID, s.t("adduser_not_found_private", username))
 	}
 }
 
@@ -747,95 +692,83 @@ func (s *SecretSantaBot) HandleForwardedMessage(msg *tgbotapi.Message) {
 	}
 
 	existing, err := s.Storage.GetParticipant(msg.ForwardFrom.ID)
-	if err == nil && existing != nil {
-		s.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ Пользователь @%s уже участвует в игре.", username))
+	if err != nil {
+		s.sendMessage(msg.Chat.ID, s.t("error_check_participant", err))
+		return
+	}
+	if existing != nil {
+		s.sendMessage(msg.Chat.ID, s.t("user_already_participant", username))
 		return
 	}
 
-	fullName := msg.ForwardFrom.FirstName
-	if msg.ForwardFrom.LastName != "" {
-		fullName += " " + msg.ForwardFrom.LastName
-	}
-	if err := s.AddParticipant(msg.ForwardFrom.ID, msg.ForwardFrom.UserName, fullName); err != nil {
-		s.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ Ошибка при добавлении: %v", err))
+	participant := participantFromUser(msg.ForwardFrom)
+	if err := s.AddParticipant(participant.UserID, participant.Username, participant.FullName); err != nil {
+		s.sendAddParticipantError(msg, err)
 		return
 	}
-	s.sendMessage(msg.Chat.ID, fmt.Sprintf("✅ Пользователь %s (@%s) добавлен в игру!", fullName, username))
+	s.sendMessage(msg.Chat.ID, s.t("added_user_username", participant.FullName, username))
 }
 
 func (s *SecretSantaBot) handleRemoveParticipant(msg *tgbotapi.Message) {
 	userID := msg.From.ID
 	existing, err := s.Storage.GetParticipant(userID)
 	if err != nil || existing == nil {
-		s.sendMessage(msg.Chat.ID, "❌ Вы не участвуете в игре.")
+		s.sendMessage(msg.Chat.ID, s.t("not_participating"))
 		return
 	}
 
 	if err := s.RemoveParticipant(userID); err != nil {
-		s.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ Ошибка при удалении: %v", err))
+		s.sendMessage(msg.Chat.ID, s.t("error_remove_participant", err))
 		return
 	}
-	s.sendMessage(msg.Chat.ID, "✅ Вы удалены из игры.")
+	s.sendMessage(msg.Chat.ID, s.t("removed_self"))
 }
 
 func (s *SecretSantaBot) handleListParticipants(msg *tgbotapi.Message) {
 	participants, err := s.Storage.GetAllParticipants()
 	if err != nil {
-		s.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ Ошибка получения списка участников: %v", err))
+		s.sendMessage(msg.Chat.ID, s.t("error_list_participants", err))
+		return
+	}
+	if len(participants) == 0 {
+		s.sendMessage(msg.Chat.ID, s.t("no_participants"))
 		return
 	}
 
-	if len(participants) == 0 {
-		s.sendMessage(msg.Chat.ID, "📝 Участников пока нет.")
-		return
+	ids := make([]int64, 0, len(participants))
+	for id := range participants {
+		ids = append(ids, id)
 	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 
 	var list strings.Builder
-	list.WriteString("📝 *Участники:*\n\n")
-	index := 1
-	for _, p := range participants {
-		escapedName := escapeMarkdown(p.FullName)
-		list.WriteString(fmt.Sprintf("%d\\. %s", index, escapedName))
-		if p.Username != "" {
-			escapedUsername := escapeMarkdown(p.Username)
-			list.WriteString(fmt.Sprintf(" \\(@%s\\)", escapedUsername))
+	list.WriteString(s.t("participants_header"))
+	for i, id := range ids {
+		participant := participants[id]
+		if participant == nil {
+			s.sendMessage(msg.Chat.ID, s.t("participants_list_corrupted"))
+			return
 		}
-		list.WriteString("\n")
-		index++
-	}
-
-	response := tgbotapi.NewMessage(msg.Chat.ID, list.String())
-	response.ParseMode = "MarkdownV2"
-	_, err = s.Bot.Send(response)
-	if err != nil {
-		log.Printf("Ошибка отправки списка участников: %v", err)
-		var plainList strings.Builder
-		plainList.WriteString("📝 Участники:\n\n")
-		index = 1
-		for _, p := range participants {
-			plainList.WriteString(fmt.Sprintf("%d. %s", index, p.FullName))
-			if p.Username != "" {
-				plainList.WriteString(fmt.Sprintf(" (@%s)", p.Username))
-			}
-			plainList.WriteString("\n")
-			index++
+		fmt.Fprintf(&list, "%d. %s", i+1, participant.FullName)
+		if participant.Username != "" {
+			fmt.Fprintf(&list, " (@%s)", participant.Username)
 		}
-		responsePlain := tgbotapi.NewMessage(msg.Chat.ID, plainList.String())
-		s.Bot.Send(responsePlain)
+		list.WriteByte('\n')
 	}
+	s.sendMessage(msg.Chat.ID, list.String())
 }
 
 func (s *SecretSantaBot) handleAddRestriction(msg *tgbotapi.Message) {
 	userID := msg.From.ID
 	existing, err := s.Storage.GetParticipant(userID)
 	if err != nil || existing == nil {
-		s.sendMessage(msg.Chat.ID, "❌ Сначала добавьте себя в игру через /add")
+		s.sendMessage(msg.Chat.ID, s.t("join_required"))
 		return
 	}
 
 	text := strings.TrimSpace(msg.CommandArguments())
 	if text == "" {
-		s.sendMessage(msg.Chat.ID, "❌ Укажите username пользователя. Пример: /restrict @username")
+		s.sendMessage(msg.Chat.ID, s.t("restrict_username_required"))
 		return
 	}
 
@@ -843,7 +776,7 @@ func (s *SecretSantaBot) handleAddRestriction(msg *tgbotapi.Message) {
 
 	participants, err := s.Storage.GetAllParticipants()
 	if err != nil {
-		s.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ Ошибка получения участников: %v", err))
+		s.sendMessage(msg.Chat.ID, s.t("error_get_participants", err))
 		return
 	}
 
@@ -858,12 +791,12 @@ func (s *SecretSantaBot) handleAddRestriction(msg *tgbotapi.Message) {
 	}
 
 	if !found {
-		s.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ Пользователь @%s не найден среди участников.", username))
+		s.sendMessage(msg.Chat.ID, s.t("user_not_found_participant", username))
 		return
 	}
 
 	if userID == forbiddenUserID {
-		s.sendMessage(msg.Chat.ID, "❌ Нельзя добавить ограничение на самого себя.")
+		s.sendMessage(msg.Chat.ID, s.t("restrict_self"))
 		return
 	}
 
@@ -871,25 +804,27 @@ func (s *SecretSantaBot) handleAddRestriction(msg *tgbotapi.Message) {
 
 	hasRestriction, err := s.Storage.HasRestriction(userID, forbiddenUserID)
 	if err != nil {
-		log.Printf("handleAddRestriction: failed to check existing restriction: %v", err)
-	} else if hasRestriction {
-		s.sendMessage(msg.Chat.ID, fmt.Sprintf("ℹ️ Ограничение уже существует: вы не получите @%s", username))
+		s.sendMessage(msg.Chat.ID, s.t("error_check_restriction", err))
+		return
+	}
+	if hasRestriction {
+		s.sendMessage(msg.Chat.ID, s.t("restriction_exists", username))
 		return
 	}
 
 	if err := s.AddRestriction(userID, forbiddenUserID, creatorID); err != nil {
-		s.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ Ошибка при добавлении ограничения: %v", err))
+		s.sendMessage(msg.Chat.ID, s.t("error_add_restriction", err))
 		return
 	}
 	log.Printf("handleAddRestriction: restriction saved to Redis successfully")
-	s.sendMessage(msg.Chat.ID, fmt.Sprintf("✅ Ограничение добавлено и сохранено: вы не получите @%s", username))
+	s.sendMessage(msg.Chat.ID, s.t("restriction_added", username))
 }
 
 func (s *SecretSantaBot) handleRemoveRestriction(msg *tgbotapi.Message) {
 	userID := msg.From.ID
 	text := strings.TrimSpace(msg.CommandArguments())
 	if text == "" {
-		s.sendMessage(msg.Chat.ID, "❌ Укажите username пользователя. Пример: /unrestrict @username")
+		s.sendMessage(msg.Chat.ID, s.t("unrestrict_username_required"))
 		return
 	}
 
@@ -900,7 +835,7 @@ func (s *SecretSantaBot) handleRemoveRestriction(msg *tgbotapi.Message) {
 
 	participants, err := s.Storage.GetAllParticipants()
 	if err != nil {
-		s.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ Ошибка получения участников: %v", err))
+		s.sendMessage(msg.Chat.ID, s.t("error_get_participants", err))
 		return
 	}
 
@@ -915,289 +850,259 @@ func (s *SecretSantaBot) handleRemoveRestriction(msg *tgbotapi.Message) {
 	}
 
 	if !found {
-		s.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ Пользователь @%s не найден.", usernameArg))
+		s.sendMessage(msg.Chat.ID, s.t("user_not_found", usernameArg))
 		return
 	}
 
 	if !isAdmin {
 		creatorID, err := s.Storage.GetRestrictionCreator(userID, forbiddenUserID)
 		if err != nil || creatorID != userID {
-			s.sendMessage(msg.Chat.ID, "❌ Вы можете удалить только свои ограничения. Администраторы могут удалять любые ограничения.")
+			s.sendMessage(msg.Chat.ID, s.t("error_remove_restriction_own"))
 			return
 		}
 	}
 
 	if err := s.RemoveRestriction(userID, forbiddenUserID); err != nil {
-		s.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ Ошибка при удалении ограничения: %v", err))
+		s.sendMessage(msg.Chat.ID, s.t("error_remove_restriction", err))
 		return
 	}
 	log.Printf("handleRemoveRestriction: restriction deleted from Redis successfully")
-	s.sendMessage(msg.Chat.ID, fmt.Sprintf("✅ Ограничение удалено из Redis для @%s", usernameArg))
+	s.sendMessage(msg.Chat.ID, s.t("restriction_removed", usernameArg))
 }
 
 func (s *SecretSantaBot) handleListRestrictions(msg *tgbotapi.Message) {
 	userID := msg.From.ID
-	username := msg.From.UserName
-	isAdmin := s.IsAdmin(username)
+	isAdmin := s.IsAdmin(msg.From.UserName)
 
 	restrictions, _, err := s.Storage.GetAllRestrictions()
 	if err != nil {
-		s.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ Ошибка получения ограничений: %v", err))
+		s.sendMessage(msg.Chat.ID, s.t("error_get_restrictions", err))
+		return
+	}
+	participants, err := s.Storage.GetAllParticipants()
+	if err != nil {
+		s.sendMessage(msg.Chat.ID, s.t("error_get_participants", err))
 		return
 	}
 
-	participants, err := s.Storage.GetAllParticipants()
-	if err != nil {
-		s.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ Ошибка получения участников: %v", err))
-		return
+	ownerIDs := make([]int64, 0, len(restrictions))
+	if isAdmin {
+		for ownerID := range restrictions {
+			ownerIDs = append(ownerIDs, ownerID)
+		}
+		sort.Slice(ownerIDs, func(i, j int) bool { return ownerIDs[i] < ownerIDs[j] })
+	} else {
+		ownerIDs = append(ownerIDs, userID)
 	}
 
 	var list strings.Builder
-	list.WriteString("📋 *Ограничения:*\n\n")
-
+	list.WriteString(s.t("restrictions_header"))
 	hasRestrictions := false
-
-	if isAdmin {
-		for userID, userRestrictions := range restrictions {
-			if len(userRestrictions) == 0 {
-				continue
-			}
-			user := participants[userID]
-			if user == nil {
-				continue
-			}
-
-			escapedUserName := escapeMarkdown(user.FullName)
-			list.WriteString(fmt.Sprintf("*%s* не получит:\n", escapedUserName))
-			for forbiddenID := range userRestrictions {
-				forbiddenUser := participants[forbiddenID]
-				if forbiddenUser != nil {
-					escapedForbiddenName := escapeMarkdown(forbiddenUser.FullName)
-					list.WriteString(fmt.Sprintf("  \\- %s", escapedForbiddenName))
-					if forbiddenUser.Username != "" {
-						escapedForbiddenUsername := escapeMarkdown(forbiddenUser.Username)
-						list.WriteString(fmt.Sprintf(" \\(@%s\\)", escapedForbiddenUsername))
-					}
-					list.WriteString("\n")
-				}
-			}
-			list.WriteString("\n")
-			hasRestrictions = true
+	for _, ownerID := range ownerIDs {
+		userRestrictions := restrictions[ownerID]
+		if len(userRestrictions) == 0 {
+			continue
 		}
-	} else {
-		userRestrictions, exists := restrictions[userID]
-		if !exists || len(userRestrictions) == 0 {
-			s.sendMessage(msg.Chat.ID, "📋 У вас нет ограничений.")
-			return
+		owner := participants[ownerID]
+		if owner == nil {
+			if !isAdmin {
+				s.sendMessage(msg.Chat.ID, s.t("restriction_owner_not_found"))
+				return
+			}
+			continue
 		}
 
-		user := participants[userID]
-		if user == nil {
-			s.sendMessage(msg.Chat.ID, "❌ Ошибка: вы не найдены среди участников.")
-			return
-		}
-
-		list.WriteString("*Вы* не получите:\n")
+		forbiddenIDs := make([]int64, 0, len(userRestrictions))
 		for forbiddenID := range userRestrictions {
+			forbiddenIDs = append(forbiddenIDs, forbiddenID)
+		}
+		sort.Slice(forbiddenIDs, func(i, j int) bool { return forbiddenIDs[i] < forbiddenIDs[j] })
+
+		var section strings.Builder
+		for _, forbiddenID := range forbiddenIDs {
 			forbiddenUser := participants[forbiddenID]
-			if forbiddenUser != nil {
-				escapedForbiddenName := escapeMarkdown(forbiddenUser.FullName)
-				list.WriteString(fmt.Sprintf("  \\- %s", escapedForbiddenName))
-				if forbiddenUser.Username != "" {
-					escapedForbiddenUsername := escapeMarkdown(forbiddenUser.Username)
-					list.WriteString(fmt.Sprintf(" \\(@%s\\)", escapedForbiddenUsername))
-				}
-				list.WriteString("\n")
+			if forbiddenUser == nil {
+				continue
+			}
+			fmt.Fprintf(&section, "  - %s", forbiddenUser.FullName)
+			if forbiddenUser.Username != "" {
+				fmt.Fprintf(&section, " (@%s)", forbiddenUser.Username)
+			}
+			section.WriteByte('\n')
+		}
+		if section.Len() == 0 {
+			continue
+		}
+
+		ownerName := s.t("restriction_owner_you")
+		if isAdmin {
+			ownerName = owner.FullName
+			if owner.Username != "" {
+				ownerName += " (@" + owner.Username + ")"
 			}
 		}
+		fmt.Fprint(&list, s.t("restriction_owner_line", ownerName, section.String()))
 		hasRestrictions = true
 	}
 
 	if !hasRestrictions {
-		s.sendMessage(msg.Chat.ID, "📋 Ограничений нет.")
+		if isAdmin {
+			s.sendMessage(msg.Chat.ID, s.t("no_restrictions_admin"))
+		} else {
+			s.sendMessage(msg.Chat.ID, s.t("no_restrictions_user"))
+		}
 		return
 	}
-
-	response := tgbotapi.NewMessage(msg.Chat.ID, list.String())
-	response.ParseMode = "MarkdownV2"
-	_, err = s.Bot.Send(response)
-	if err != nil {
-		log.Printf("Failed to send restrictions list: %v", err)
-		var plainList strings.Builder
-		plainList.WriteString("📋 Ограничения:\n\n")
-		if isAdmin {
-			for userID, userRestrictions := range restrictions {
-				if len(userRestrictions) == 0 {
-					continue
-				}
-				user := participants[userID]
-				if user == nil {
-					continue
-				}
-				plainList.WriteString(fmt.Sprintf("%s не получит:\n", user.FullName))
-				for forbiddenID := range userRestrictions {
-					forbiddenUser := participants[forbiddenID]
-					if forbiddenUser != nil {
-						plainList.WriteString(fmt.Sprintf("  - %s", forbiddenUser.FullName))
-						if forbiddenUser.Username != "" {
-							plainList.WriteString(fmt.Sprintf(" (@%s)", forbiddenUser.Username))
-						}
-						plainList.WriteString("\n")
-					}
-				}
-				plainList.WriteString("\n")
-			}
-		} else {
-			userRestrictions := restrictions[userID]
-			plainList.WriteString("Вы не получите:\n")
-			for forbiddenID := range userRestrictions {
-				forbiddenUser := participants[forbiddenID]
-				if forbiddenUser != nil {
-					plainList.WriteString(fmt.Sprintf("  - %s", forbiddenUser.FullName))
-					if forbiddenUser.Username != "" {
-						plainList.WriteString(fmt.Sprintf(" (@%s)", forbiddenUser.Username))
-					}
-					plainList.WriteString("\n")
-				}
-			}
-		}
-		responsePlain := tgbotapi.NewMessage(msg.Chat.ID, plainList.String())
-		s.Bot.Send(responsePlain)
-	}
+	s.sendMessage(msg.Chat.ID, list.String())
 }
 
 func (s *SecretSantaBot) handleGenerate(msg *tgbotapi.Message) {
 	username := msg.From.UserName
 	if !s.IsAdmin(username) {
-		s.sendMessage(msg.Chat.ID, "❌ Эта команда доступна только администраторам.")
+		s.sendMessage(msg.Chat.ID, s.t("admin_only"))
 		return
 	}
 
 	participants, err := s.Storage.GetAllParticipants()
 	if err != nil {
-		s.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ Ошибка получения участников: %v", err))
+		s.sendMessage(msg.Chat.ID, s.t("error_get_participants", err))
 		return
 	}
 
 	if len(participants) < 2 {
-		s.sendMessage(msg.Chat.ID, "❌ Нужно минимум 2 участника для игры.")
+		s.sendMessage(msg.Chat.ID, s.t("min_participants"))
 		return
 	}
 
 	err = s.GenerateAssignments()
 	if err != nil {
-		escapedError := escapeMarkdown(err.Error())
-		errorMsg := fmt.Sprintf("❌ *Ошибка при генерации распределения:*\n\n%s\n\n"+
-			"*Возможные причины:*\n"+
-			"• Слишком много ограничений\n"+
-			"• Невозможно создать валидное распределение с текущими ограничениями\n\n"+
-			"*Решение:*\n"+
-			"Попробуйте уменьшить количество ограничений или изменить их\\.", escapedError)
+		errorMsg := s.t("generation_error", err)
 		s.sendMessage(msg.Chat.ID, errorMsg)
 		if msg.Chat.IsGroup() || msg.Chat.IsSuperGroup() {
-			adminUserID := msg.From.ID
-			adminMsg := tgbotapi.NewMessage(adminUserID, errorMsg)
-			adminMsg.ParseMode = "MarkdownV2"
-			s.Bot.Send(adminMsg)
+			s.sendMessage(msg.From.ID, errorMsg)
 		}
 		return
 	}
 
-	if err := s.Storage.SaveGameState(true, false); err != nil {
-		s.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ Ошибка сохранения состояния игры: %v", err))
-		return
-	}
-	s.sendMessage(msg.Chat.ID, "✅ Распределение успешно создано! Используйте /startgame чтобы начать игру и отправить результаты участникам.")
+	s.sendMessage(msg.Chat.ID, s.t("generation_success"))
 }
 
 func (s *SecretSantaBot) handleSendAssignments(msg *tgbotapi.Message) {
-	username := msg.From.UserName
-	if !s.IsAdmin(username) {
-		s.sendMessage(msg.Chat.ID, "❌ Эта команда доступна только администраторам.")
-		return
-	}
-
-	gameActive, _, err := s.Storage.GetGameState()
-	if err != nil {
-		s.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ Ошибка получения состояния игры: %v", err))
-		return
-	}
-
-	if !gameActive {
-		s.sendMessage(msg.Chat.ID, "❌ Сначала создайте распределение через /generate")
-		return
-	}
-
-	assignments, err := s.Storage.GetAllAssignments()
-	if err != nil {
-		s.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ Ошибка получения назначений: %v", err))
-		return
-	}
-
-	if len(assignments) == 0 {
-		s.sendMessage(msg.Chat.ID, "❌ Сначала создайте распределение через /generate")
-		return
-	}
-
-	successCount := 0
-	failedCount := 0
-
-	for userID := range assignments {
-		err := s.SendAssignment(userID)
-		if err != nil {
-			log.Printf("Failed to send message to user %d: %v", userID, err)
-			failedCount++
-		} else {
-			successCount++
-		}
-	}
-
-	resultMsg := fmt.Sprintf("✅ *Игра начата!*\n\n"+
-		"Отправлено сообщений: %d\n"+
-		"Ошибок: %d\n\n"+
-		"Все участники получили информацию о своих получателях.", successCount, failedCount)
-	s.sendMessage(msg.Chat.ID, resultMsg)
-
-	if msg.Chat.IsGroup() || msg.Chat.IsSuperGroup() {
-		adminUserID := msg.From.ID
-		adminMsg := tgbotapi.NewMessage(adminUserID, resultMsg)
-		adminMsg.ParseMode = "Markdown"
-		s.Bot.Send(adminMsg)
-	}
-
-	if err := s.Storage.SaveGameState(true, true); err != nil {
-		log.Printf("Failed to save game state: %v", err)
-	}
-}
-
-func (s *SecretSantaBot) handleReset(msg *tgbotapi.Message) {
-	if err := s.Storage.ClearAll(); err != nil {
-		s.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ Ошибка при сбросе игры: %v", err))
-		return
-	}
-	s.sendMessage(msg.Chat.ID, "🔄 Игра сброшена. Можно начинать заново!")
-}
-
-func (s *SecretSantaBot) handleStatus(msg *tgbotapi.Message) {
-	participants, err := s.Storage.GetAllParticipants()
-	if err != nil {
-		s.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ Ошибка получения статуса: %v", err))
+	if !s.IsAdmin(msg.From.UserName) {
+		s.sendMessage(msg.Chat.ID, s.t("admin_only"))
 		return
 	}
 
 	gameActive, gameStarted, err := s.Storage.GetGameState()
 	if err != nil {
-		s.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ Ошибка получения состояния игры: %v", err))
+		s.sendMessage(msg.Chat.ID, s.t("error_game_state", err))
+		return
+	}
+	if !gameActive {
+		s.sendMessage(msg.Chat.ID, s.t("generate_first"))
+		return
+	}
+	if gameStarted {
+		s.sendMessage(msg.Chat.ID, s.t("already_sent"))
+		return
+	}
+	if err := s.ValidateAssignments(); err != nil {
+		s.sendMessage(msg.Chat.ID, s.t("invalid_assignments"))
+		log.Printf("handleSendAssignments: assignment validation failed: %v", err)
 		return
 	}
 
-	gameActiveText := map[bool]string{true: "✅ Да", false: "❌ Нет"}[gameActive]
-	gameStartedText := map[bool]string{true: "✅ Да", false: "❌ Нет"}[gameStarted]
+	assignments, err := s.Storage.GetAllAssignments()
+	if err != nil || len(assignments) == 0 {
+		s.sendMessage(msg.Chat.ID, s.t("assignments_unavailable"))
+		return
+	}
+	deliveries, err := s.Storage.GetAllDeliveries()
+	if err != nil {
+		s.sendMessage(msg.Chat.ID, s.t("error_delivery_status", err))
+		return
+	}
 
-	status := fmt.Sprintf("📊 *Статус игры:*\n\n"+
-		"Участников: %d\n"+
-		"Распределение создано: %s\n"+
-		"Результаты отправлены: %s",
+	userIDs := make([]int64, 0, len(assignments))
+	for userID := range assignments {
+		userIDs = append(userIDs, userID)
+	}
+	sort.Slice(userIDs, func(i, j int) bool { return userIDs[i] < userIDs[j] })
+
+	successCount := 0
+	failedCount := 0
+	alreadyDelivered := 0
+	for _, userID := range userIDs {
+		if deliveries[userID] {
+			alreadyDelivered++
+			continue
+		}
+		if err := s.SendAssignment(userID); err != nil {
+			failedCount++
+			continue
+		}
+		if err := s.Storage.SaveDelivery(userID); err != nil {
+			log.Printf("handleSendAssignments: message sent but delivery marker failed for userID=%d: %v", userID, err)
+			failedCount++
+			continue
+		}
+		successCount++
+	}
+
+	allDelivered := failedCount == 0 && successCount+alreadyDelivered == len(assignments)
+	if err := s.Storage.SaveGameState(true, allDelivered); err != nil {
+		s.sendMessage(msg.Chat.ID, s.t("error_save_delivery_state", err))
+		return
+	}
+
+	status := s.t("delivery_success_status")
+	closing := s.t("delivery_success_closing")
+	if !allDelivered {
+		status = s.t("delivery_partial_status")
+		closing = s.t("delivery_partial_closing")
+	}
+	resultMsg := s.t("delivery_result", status, successCount, alreadyDelivered, failedCount, closing)
+	s.sendMessage(msg.Chat.ID, resultMsg)
+	if msg.Chat.IsGroup() || msg.Chat.IsSuperGroup() {
+		s.sendMessage(msg.From.ID, resultMsg)
+	}
+}
+
+func (s *SecretSantaBot) handleReset(msg *tgbotapi.Message) {
+	if !s.IsAdmin(msg.From.UserName) {
+		s.sendMessage(msg.Chat.ID, s.t("admin_only"))
+		return
+	}
+	if err := s.Storage.ClearAll(); err != nil {
+		s.sendMessage(msg.Chat.ID, s.t("error_reset", err))
+		return
+	}
+	s.sendMessage(msg.Chat.ID, s.t("reset_success"))
+}
+
+func (s *SecretSantaBot) handleStatus(msg *tgbotapi.Message) {
+	participants, err := s.Storage.GetAllParticipants()
+	if err != nil {
+		s.sendMessage(msg.Chat.ID, s.t("error_status", err))
+		return
+	}
+
+	gameActive, gameStarted, err := s.Storage.GetGameState()
+	if err != nil {
+		s.sendMessage(msg.Chat.ID, s.t("error_game_state", err))
+		return
+	}
+
+	gameActiveText := s.t("no")
+	if gameActive {
+		gameActiveText = s.t("yes")
+	}
+	gameStartedText := s.t("no")
+	if gameStarted {
+		gameStartedText = s.t("yes")
+	}
+
+	status := s.t("status_markdown",
 		len(participants),
 		escapeMarkdown(gameActiveText),
 		escapeMarkdown(gameStartedText))
@@ -1207,11 +1112,7 @@ func (s *SecretSantaBot) handleStatus(msg *tgbotapi.Message) {
 	_, err = s.Bot.Send(response)
 	if err != nil {
 		log.Printf("Failed to send status: %v", err)
-		statusPlain := fmt.Sprintf("📊 Статус игры:\n\n"+
-			"Участников: %d\n"+
-			"Распределение создано: %s\n"+
-			"Результаты отправлены: %s",
-			len(participants), gameActiveText, gameStartedText)
+		statusPlain := s.t("status_plain", len(participants), gameActiveText, gameStartedText)
 		responsePlain := tgbotapi.NewMessage(msg.Chat.ID, statusPlain)
 		s.Bot.Send(responsePlain)
 	}
@@ -1219,112 +1120,82 @@ func (s *SecretSantaBot) handleStatus(msg *tgbotapi.Message) {
 
 func (s *SecretSantaBot) handleMembersCount(msg *tgbotapi.Message) {
 	if !msg.Chat.IsGroup() && !msg.Chat.IsSuperGroup() {
-		s.sendMessage(msg.Chat.ID, "❌ Эта команда работает только в группах.")
+		s.sendMessage(msg.Chat.ID, s.t("group_only"))
 		return
 	}
 
 	participants, err := s.Storage.GetAllParticipants()
-	savedCount := 0
-	gameParticipants := 0
-	if err == nil {
-		savedCount = len(participants)
-		for _, p := range participants {
-			if p.Username != "" {
-				gameParticipants++
-			}
-		}
+	if err != nil {
+		s.sendMessage(msg.Chat.ID, s.t("error_get_participants", err))
+		return
+	}
+	knownUsers, err := s.Storage.GetAllKnownUsers()
+	if err != nil {
+		s.sendMessage(msg.Chat.ID, s.t("error_known_users", err))
+		return
 	}
 
 	admins, err := s.Bot.GetChatAdministrators(tgbotapi.ChatAdministratorsConfig{
 		ChatConfig: tgbotapi.ChatConfig{ChatID: msg.Chat.ID},
 	})
-	adminCount := 0
-	if err == nil {
-		adminCount = len(admins)
+	if err != nil {
+		s.sendMessage(msg.Chat.ID, s.t("error_get_admins"))
+		return
+	}
+	membersCount, err := s.Bot.GetChatMembersCount(tgbotapi.ChatMemberCountConfig{
+		ChatConfig: tgbotapi.ChatConfig{ChatID: msg.Chat.ID},
+	})
+	if err != nil {
+		s.sendMessage(msg.Chat.ID, s.t("error_members_count"))
+		return
 	}
 
-	var membersCount int
-	apiURL := fmt.Sprintf("https://api.telegram.org/bot%s/getChatMemberCount?chat_id=%d", s.Bot.Token, msg.Chat.ID)
-	resp, err := http.Get(apiURL)
-	if err == nil {
-		defer resp.Body.Close()
-		body, err := io.ReadAll(resp.Body)
-		if err == nil {
-			var result struct {
-				OK     bool `json:"ok"`
-				Result int  `json:"result"`
-			}
-			if json.Unmarshal(body, &result) == nil && result.OK {
-				membersCount = result.Result
-				log.Printf("handleMembersCount: group has %d members", membersCount)
-			}
-		}
-	} else {
-		log.Printf("handleMembersCount: failed to get member count: %v", err)
-	}
-
-	message := "📊 *Информация о группе:*\n\n"
-	if membersCount > 0 {
-		message += fmt.Sprintf("Участников в группе: %d\n", membersCount)
-	}
-	message += fmt.Sprintf("Администраторов: %d\n", adminCount)
-	message += fmt.Sprintf("Сохранено ботом: %d пользователей\n", savedCount)
-	message += fmt.Sprintf("Участвует в игре: %d", gameParticipants)
+	message := s.t("group_info", membersCount, len(admins), len(knownUsers), len(participants))
 
 	s.sendMessage(msg.Chat.ID, message)
 }
 
 func (s *SecretSantaBot) CheckTriggerWords(msg *tgbotapi.Message) {
-	if msg.From == nil {
+	if msg == nil || msg.From == nil || msg.IsCommand() {
 		return
 	}
 
 	text := strings.ToLower(msg.Text)
+	sendTriggerResponse := func(triggerWord string) {
+		messages, err := s.Storage.GetTriggerMessages(triggerWord)
+		if err != nil {
+			log.Printf("CheckTriggerWords: failed to load a trigger response for userID=%d", msg.From.ID)
+			return
+		}
+		if len(messages) > 0 {
+			s.sendMessage(msg.Chat.ID, messages[rand.Intn(len(messages))])
+			return
+		}
+		s.sendMessage(msg.Chat.ID, s.t("default_trigger_response"))
+	}
 
 	allTriggerWords, err := s.Storage.GetAllTriggerWords()
-	if err == nil {
+	if err != nil {
+		log.Printf("CheckTriggerWords: failed to list trigger words: %v", err)
+	} else {
 		for _, triggerWord := range allTriggerWords {
-			if strings.Contains(text, strings.ToLower(triggerWord)) {
-				messages, err := s.Storage.GetTriggerMessages(triggerWord)
-				if err == nil && len(messages) > 0 {
-					randomMessage := messages[rand.Intn(len(messages))]
-					s.sendMessage(msg.Chat.ID, randomMessage)
-					log.Printf("Trigger word '%s' detected in message from user %d, sent random message (total: %d)", triggerWord, msg.From.ID, len(messages))
-					return
-				}
+			if triggerWord = strings.TrimSpace(triggerWord); triggerWord != "" && strings.Contains(text, strings.ToLower(triggerWord)) {
+				sendTriggerResponse(triggerWord)
+				return
 			}
 		}
 	}
 
 	for _, triggerWord := range s.TriggerWords {
-		if strings.Contains(text, strings.ToLower(triggerWord)) {
-			messages, err := s.Storage.GetTriggerMessages(triggerWord)
-			if err == nil && len(messages) > 0 {
-				randomMessage := messages[rand.Intn(len(messages))]
-				s.sendMessage(msg.Chat.ID, randomMessage)
-				log.Printf("Config trigger word '%s' detected in message from user %d, sent random message (total: %d)", triggerWord, msg.From.ID, len(messages))
-			} else {
-				curseMessage := "💩 Санта проклинает тебя на понос и желает дерьмового нового года! 💩"
-				s.sendMessage(msg.Chat.ID, curseMessage)
-				log.Printf("Config trigger word '%s' detected in message from user %d, sent default message (no custom messages found)", triggerWord, msg.From.ID)
-			}
+		if triggerWord = strings.TrimSpace(triggerWord); triggerWord != "" && strings.Contains(text, strings.ToLower(triggerWord)) {
+			sendTriggerResponse(triggerWord)
 			return
 		}
 	}
 
-	userTriggers := s.UserTriggers[msg.From.ID]
-	for _, triggerWord := range userTriggers {
-		if strings.Contains(text, strings.ToLower(triggerWord)) {
-			messages, err := s.Storage.GetTriggerMessages(triggerWord)
-			if err == nil && len(messages) > 0 {
-				randomMessage := messages[rand.Intn(len(messages))]
-				s.sendMessage(msg.Chat.ID, randomMessage)
-				log.Printf("User trigger word '%s' detected in message from user %d, sent random message (total: %d)", triggerWord, msg.From.ID, len(messages))
-			} else {
-				curseMessage := "💩 Санта проклинает тебя на понос и желает дерьмового нового года! 💩"
-				s.sendMessage(msg.Chat.ID, curseMessage)
-				log.Printf("User trigger word '%s' detected in message from user %d, sent default message (no custom messages found)", triggerWord, msg.From.ID)
-			}
+	for _, triggerWord := range s.UserTriggers[msg.From.ID] {
+		if triggerWord = strings.TrimSpace(triggerWord); triggerWord != "" && strings.Contains(text, strings.ToLower(triggerWord)) {
+			sendTriggerResponse(triggerWord)
 			return
 		}
 	}
@@ -1334,7 +1205,7 @@ func (s *SecretSantaBot) handleSetWish(msg *tgbotapi.Message) {
 	userID := msg.From.ID
 	existing, err := s.Storage.GetParticipant(userID)
 	if err != nil || existing == nil {
-		s.sendMessage(msg.Chat.ID, "❌ Сначала добавьте себя в игру через /add")
+		s.sendMessage(msg.Chat.ID, s.t("join_required"))
 		return
 	}
 
@@ -1342,39 +1213,39 @@ func (s *SecretSantaBot) handleSetWish(msg *tgbotapi.Message) {
 	if wish == "" {
 		currentWish, err := s.Storage.GetWish(userID)
 		if err == nil && currentWish != "" {
-			s.sendMessage(msg.Chat.ID, fmt.Sprintf("💝 Ваше текущее желание:\n\n%s\n\nЧтобы изменить, используйте: /wish новое желание", currentWish))
+			s.sendMessage(msg.Chat.ID, s.t("wish_current", currentWish))
 		} else {
-			s.sendMessage(msg.Chat.ID, "❌ Укажите ваше желание. Пример: /wish Хочу получить книгу")
+			s.sendMessage(msg.Chat.ID, s.t("wish_required"))
 		}
 		return
 	}
 
 	if err := s.Storage.SaveWish(userID, wish); err != nil {
-		s.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ Ошибка при сохранении желания: %v", err))
+		s.sendMessage(msg.Chat.ID, s.t("error_save_wish", err))
 		return
 	}
 
-	s.sendMessage(msg.Chat.ID, fmt.Sprintf("✅ Ваше желание сохранено:\n\n%s\n\nВы можете изменить его в любой момент, используя /wish новое желание", wish))
+	s.sendMessage(msg.Chat.ID, s.t("wish_saved", wish))
 }
 
 func (s *SecretSantaBot) handleGetWish(msg *tgbotapi.Message) {
 	userID := msg.From.ID
 	existing, err := s.Storage.GetParticipant(userID)
 	if err != nil || existing == nil {
-		s.sendMessage(msg.Chat.ID, "❌ Сначала добавьте себя в игру через /add")
+		s.sendMessage(msg.Chat.ID, s.t("join_required"))
 		return
 	}
 
 	wish, err := s.Storage.GetWish(userID)
 	if err != nil {
-		s.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ Ошибка при получении желания: %v", err))
+		s.sendMessage(msg.Chat.ID, s.t("error_get_wish", err))
 		return
 	}
 
 	if wish == "" {
-		s.sendMessage(msg.Chat.ID, "💝 У вас пока нет сохраненного желания.\n\nИспользуйте /wish ваше желание чтобы добавить его.")
+		s.sendMessage(msg.Chat.ID, s.t("wish_empty"))
 	} else {
-		s.sendMessage(msg.Chat.ID, fmt.Sprintf("💝 Ваше желание:\n\n%s", wish))
+		s.sendMessage(msg.Chat.ID, s.t("wish_value", wish))
 	}
 }
 
@@ -1382,23 +1253,23 @@ func (s *SecretSantaBot) handleDeleteWish(msg *tgbotapi.Message) {
 	userID := msg.From.ID
 	existing, err := s.Storage.GetParticipant(userID)
 	if err != nil || existing == nil {
-		s.sendMessage(msg.Chat.ID, "❌ Сначала добавьте себя в игру через /add")
+		s.sendMessage(msg.Chat.ID, s.t("join_required"))
 		return
 	}
 
 	if err := s.Storage.DeleteWish(userID); err != nil {
-		s.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ Ошибка при удалении желания: %v", err))
+		s.sendMessage(msg.Chat.ID, s.t("error_delete_wish", err))
 		return
 	}
 
-	s.sendMessage(msg.Chat.ID, "✅ Ваше желание удалено.")
+	s.sendMessage(msg.Chat.ID, s.t("wish_deleted"))
 }
 
 func (s *SecretSantaBot) handleAddTrigger(msg *tgbotapi.Message) {
 	userID := msg.From.ID
 	triggerWord := strings.TrimSpace(msg.CommandArguments())
 	if triggerWord == "" {
-		s.sendMessage(msg.Chat.ID, "❌ Укажите слово-триггер. Пример: /addtrigger плохое_слово")
+		s.sendMessage(msg.Chat.ID, s.t("trigger_required"))
 		return
 	}
 
@@ -1410,26 +1281,25 @@ func (s *SecretSantaBot) handleAddTrigger(msg *tgbotapi.Message) {
 
 	for _, existing := range s.UserTriggers[userID] {
 		if existing == triggerWord {
-			s.sendMessage(msg.Chat.ID, fmt.Sprintf("ℹ️ Слово '%s' уже добавлено в ваши триггеры", triggerWord))
+			s.sendMessage(msg.Chat.ID, s.t("trigger_exists", triggerWord))
 			return
 		}
 	}
 
 	s.UserTriggers[userID] = append(s.UserTriggers[userID], triggerWord)
-	s.sendMessage(msg.Chat.ID, fmt.Sprintf("✅ Слово-триггер '%s' добавлено! Теперь при упоминании этого слова бот отправит специальное сообщение.", triggerWord))
-	log.Printf("User %d added trigger word: %s", userID, triggerWord)
+	s.sendMessage(msg.Chat.ID, s.t("trigger_added", triggerWord))
 }
 
 func (s *SecretSantaBot) handleAddTriggerMessage(msg *tgbotapi.Message) {
 	args := strings.TrimSpace(msg.CommandArguments())
 	if args == "" {
-		s.sendMessage(msg.Chat.ID, "❌ Укажите триггерное слово и сообщение. Пример: /addtriggermessage слово|Сообщение для отправки")
+		s.sendMessage(msg.Chat.ID, s.t("trigger_message_required"))
 		return
 	}
 
 	parts := strings.SplitN(args, "|", 2)
 	if len(parts) != 2 {
-		s.sendMessage(msg.Chat.ID, "❌ Неверный формат. Используйте: /addtriggermessage слово|Сообщение для отправки\n\nПример: /addtriggermessage мат|💩 Санта проклинает тебя!")
+		s.sendMessage(msg.Chat.ID, s.t("trigger_message_format"))
 		return
 	}
 
@@ -1437,35 +1307,35 @@ func (s *SecretSantaBot) handleAddTriggerMessage(msg *tgbotapi.Message) {
 	message := strings.TrimSpace(parts[1])
 
 	if triggerWord == "" || message == "" {
-		s.sendMessage(msg.Chat.ID, "❌ Триггерное слово и сообщение не могут быть пустыми.")
+		s.sendMessage(msg.Chat.ID, s.t("trigger_message_empty"))
 		return
 	}
 
 	if err := s.Storage.SaveTriggerMessage(triggerWord, message); err != nil {
-		s.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ Ошибка при сохранении сообщения: %v", err))
+		s.sendMessage(msg.Chat.ID, s.t("error_save_trigger_message", err))
 		return
 	}
 
 	messages, err := s.Storage.GetTriggerMessages(triggerWord)
 	if err == nil {
-		s.sendMessage(msg.Chat.ID, fmt.Sprintf("✅ Сообщение добавлено к триггеру '%s'!\n\nВсего сообщений для этого триггера: %d\n\nПри обнаружении слова '%s' бот случайным образом выберет одно из сообщений.", triggerWord, len(messages), triggerWord))
+		s.sendMessage(msg.Chat.ID, s.t("trigger_message_saved_count", triggerWord, len(messages), triggerWord))
 	} else {
-		s.sendMessage(msg.Chat.ID, fmt.Sprintf("✅ Сообщение добавлено к триггеру '%s'!", triggerWord))
+		s.sendMessage(msg.Chat.ID, s.t("trigger_message_saved", triggerWord))
 	}
-	log.Printf("User %d added trigger message for word '%s': %s", msg.From.ID, triggerWord, message)
+	log.Printf("User %d added a trigger message", msg.From.ID)
 }
 
 func (s *SecretSantaBot) handleAddComment(msg *tgbotapi.Message) {
 	userID := msg.From.ID
 	args := strings.TrimSpace(msg.CommandArguments())
 	if args == "" {
-		s.sendMessage(msg.Chat.ID, "❌ Укажите участника и комментарий. Пример: /comment @username Текст комментария")
+		s.sendMessage(msg.Chat.ID, s.t("comment_required"))
 		return
 	}
 
 	parts := strings.Fields(args)
 	if len(parts) < 2 {
-		s.sendMessage(msg.Chat.ID, "❌ Неверный формат. Используйте: /comment @username Текст комментария")
+		s.sendMessage(msg.Chat.ID, s.t("comment_format"))
 		return
 	}
 
@@ -1474,14 +1344,18 @@ func (s *SecretSantaBot) handleAddComment(msg *tgbotapi.Message) {
 
 	participants, err := s.Storage.GetAllParticipants()
 	if err != nil {
-		s.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ Ошибка получения участников: %v", err))
+		s.sendMessage(msg.Chat.ID, s.t("error_get_participants", err))
+		return
+	}
+	if participants[userID] == nil {
+		s.sendMessage(msg.Chat.ID, s.t("comment_participants_only"))
 		return
 	}
 
 	var receiverID int64
 	found := false
 	for id, p := range participants {
-		if strings.EqualFold(p.Username, usernameArg) {
+		if p != nil && strings.EqualFold(p.Username, usernameArg) {
 			receiverID = id
 			found = true
 			break
@@ -1489,17 +1363,17 @@ func (s *SecretSantaBot) handleAddComment(msg *tgbotapi.Message) {
 	}
 
 	if !found {
-		s.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ Пользователь @%s не найден среди участников.", usernameArg))
+		s.sendMessage(msg.Chat.ID, s.t("user_not_found_participant", usernameArg))
 		return
 	}
 
 	if userID == receiverID {
-		s.sendMessage(msg.Chat.ID, "❌ Нельзя добавить комментарий для самого себя.")
+		s.sendMessage(msg.Chat.ID, s.t("comment_self"))
 		return
 	}
 
 	if err := s.Storage.SaveComment(receiverID, userID, commentText); err != nil {
-		s.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ Ошибка при сохранении комментария: %v", err))
+		s.sendMessage(msg.Chat.ID, s.t("error_save_comment", err))
 		return
 	}
 
@@ -1509,11 +1383,14 @@ func (s *SecretSantaBot) handleAddComment(msg *tgbotapi.Message) {
 		receiverName += " (@" + receiver.Username + ")"
 	}
 
-	s.sendMessage(msg.Chat.ID, fmt.Sprintf("✅ Комментарий добавлен для %s!\n\n💬 Ваш комментарий:\n%s", receiverName, commentText))
-	log.Printf("User %d added comment for receiverID=%d: %s", userID, receiverID, commentText)
+	s.sendMessage(msg.Chat.ID, s.t("comment_added", receiverName, commentText))
 }
 
 func (s *SecretSantaBot) sendMessage(chatID int64, text string) {
-	msg := tgbotapi.NewMessage(chatID, text)
-	s.Bot.Send(msg)
+	for _, chunk := range splitTelegramMessage(text, 4000) {
+		if _, err := s.Bot.Send(tgbotapi.NewMessage(chatID, chunk)); err != nil {
+			log.Printf("sendMessage: failed to send message to chatID=%d: %v", chatID, err)
+			return
+		}
+	}
 }

@@ -11,6 +11,7 @@ type Config struct {
 	Telegram struct {
 		BotToken string
 		Admins   []string
+		Language string
 	}
 	Redis struct {
 		Host     string
@@ -21,49 +22,56 @@ type Config struct {
 	TriggerWords []string
 }
 
+func splitNonEmpty(value string) []string {
+	items := make([]string, 0)
+	for _, item := range strings.Split(value, ",") {
+		if item = strings.TrimSpace(item); item != "" {
+			items = append(items, item)
+		}
+	}
+	return items
+}
+
 func LoadFromEnv() (*Config, error) {
 	cfg := &Config{}
 
-	cfg.Telegram.BotToken = os.Getenv("TELEGRAM_BOT_TOKEN")
+	cfg.Telegram.BotToken = strings.TrimSpace(os.Getenv("TELEGRAM_BOT_TOKEN"))
 	if cfg.Telegram.BotToken == "" {
 		return nil, fmt.Errorf("TELEGRAM_BOT_TOKEN environment variable is required")
 	}
 
-	adminsStr := os.Getenv("TELEGRAM_ADMINS")
-	if adminsStr != "" {
-		cfg.Telegram.Admins = strings.Split(adminsStr, ",")
-		for i := range cfg.Telegram.Admins {
-			cfg.Telegram.Admins[i] = strings.TrimSpace(cfg.Telegram.Admins[i])
-		}
+	cfg.Telegram.Admins = splitNonEmpty(os.Getenv("TELEGRAM_ADMINS"))
+
+	cfg.Telegram.Language = strings.ToLower(strings.TrimSpace(os.Getenv("BOT_LANGUAGE")))
+	if cfg.Telegram.Language == "" {
+		cfg.Telegram.Language = "ru"
+	}
+	if cfg.Telegram.Language != "ru" && cfg.Telegram.Language != "en" {
+		return nil, fmt.Errorf("BOT_LANGUAGE must be ru or en, got %q", os.Getenv("BOT_LANGUAGE"))
 	}
 
-	cfg.Redis.Host = os.Getenv("REDIS_HOST")
+	cfg.Redis.Host = strings.TrimSpace(os.Getenv("REDIS_HOST"))
 	if cfg.Redis.Host == "" {
 		cfg.Redis.Host = "localhost"
 	}
 
-	cfg.Redis.Port = os.Getenv("REDIS_PORT")
+	cfg.Redis.Port = strings.TrimSpace(os.Getenv("REDIS_PORT"))
 	if cfg.Redis.Port == "" {
 		cfg.Redis.Port = "6379"
 	}
 
 	cfg.Redis.Password = os.Getenv("REDIS_PASSWORD")
 
-	dbStr := os.Getenv("REDIS_DB")
+	dbStr := strings.TrimSpace(os.Getenv("REDIS_DB"))
 	if dbStr != "" {
 		db, err := strconv.Atoi(dbStr)
-		if err == nil {
-			cfg.Redis.DB = db
+		if err != nil || db < 0 {
+			return nil, fmt.Errorf("REDIS_DB must be a non-negative integer, got %q", dbStr)
 		}
+		cfg.Redis.DB = db
 	}
 
-	triggerWordsStr := os.Getenv("TRIGGER_WORDS")
-	if triggerWordsStr != "" {
-		cfg.TriggerWords = strings.Split(triggerWordsStr, ",")
-		for i := range cfg.TriggerWords {
-			cfg.TriggerWords[i] = strings.TrimSpace(cfg.TriggerWords[i])
-		}
-	}
+	cfg.TriggerWords = splitNonEmpty(os.Getenv("TRIGGER_WORDS"))
 
 	return cfg, nil
 }

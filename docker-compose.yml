@@ -26,6 +26,7 @@ services:
     environment:
       - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN}
       - TELEGRAM_ADMINS=${TELEGRAM_ADMINS}
+      - BOT_LANGUAGE=${BOT_LANGUAGE:-ru}
       - REDIS_HOST=redis
       - REDIS_PORT=6379
       - REDIS_PASSWORD=${REDIS_PASSWORD:-}

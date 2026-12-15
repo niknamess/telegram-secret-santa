@@ -19,9 +19,11 @@ secret-santa-bot
 *_test.go
 *.test
 
-# Documentation
+# Documentation and local agent skills
 README.md
 *.md
+.agents
+.work
 
 # Docker
 Dockerfile
